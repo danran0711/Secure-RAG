@@ -67,7 +67,7 @@ view_unanswered.py     未命中问题统计（TOP 20 频次）
 requirements.txt       依赖清单（可选）
 ```
 
-运行后自动生成（**不要提交到 Git**）：
+运行后自动生成：
 
 ```
 faiss_index/              向量索引
