@@ -1,0 +1,19 @@
+# Secure-RAG 依赖
+# 安装：pip install -r requirements.txt
+langchain
+langchain-community
+langchain-ollama
+faiss-cpu
+pypdf
+pymupdf
+pdfplumber
+python-docx
+openpyxl
+flask
+flask-cors
+requests
+numpy
+
+# 可选：扫描件 OCR（二选一，装了才会启用）
+# rapidocr-onnxruntime
+# paddleocr
