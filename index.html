@@ -73,6 +73,11 @@
   .row:hover .tools{opacity:1}
   .tools button{ border:none;background:transparent;color:var(--text-dim);cursor:pointer; font-size:12px;padding:3px 8px;border-radius:6px;font-family:inherit;transition:.15s; }
   .tools button:hover{background:var(--hover);color:var(--primary)}
+  /* 反馈按钮常显，不用悬停才看得到 */
+  .tools .fb-btn{opacity:1;border:1px solid var(--border)}
+  .tools .fb-btn:hover{border-color:var(--primary)}
+  .tools .fb-btn.active{background:rgba(26,115,232,.12);color:var(--primary);border-color:var(--primary)}
+  .tools .fb-done{font-size:11.5px;color:var(--text-dim);padding:3px 6px}
 
   .thinking{display:inline-flex;gap:5px;padding:3px 0}
   .thinking i{width:6px;height:6px;border-radius:50%;background:var(--text-dim);animation:bounce 1.3s infinite}
@@ -245,52 +250,104 @@
       else if (m.error) content = `<div class="bubble error">${escapeHtml(m.content)}</div>`;
       else content = `<div class="bubble">${mdToHtml(m.content)}</div>`;
 
-      // 简单加上复制按钮
+      // 简单加上复制按钮 + 有用/没用反馈
       let tools = '';
       if (m.role === 'bot' && !m.error) {
-        tools = `<div class="tools"><button onclick="navigator.clipboard.writeText('${m.content.replace(/'/g, "\\\\'")}');alert('已复制')">复制</button></div>`;
+        let fb = '';
+        if (m.id) {
+          const picked = m.feedback === true ? ' active' : '';
+          const pickedNo = m.feedback === false ? ' active' : '';
+          const done = m.feedback !== null && m.feedback !== undefined;
+          fb = done
+            ? `<span class="fb-done">${m.feedback ? '已标记有用' : '已标记没用'}</span>`
+            : `<button class="fb-btn${picked}" data-fb="1" data-id="${m.id}">👍 有用</button>` +
+              `<button class="fb-btn${pickedNo}" data-fb="0" data-id="${m.id}">👎 没用</button>`;
+        }
+        tools = `<div class="tools">${fb}` +
+          `<button onclick="navigator.clipboard.writeText('${m.content.replace(/'/g, "\\\\'")}');alert('已复制')">复制</button></div>`;
       }
-      
+
       row.innerHTML = av + `<div class="wrap">${content}${tools}</div>`;
       el.messages.appendChild(row);
+    });
+
+    // 绑定反馈按钮（用事件委托之外的直接绑定，渲染是整块重建）
+    el.messages.querySelectorAll('button[data-fb]').forEach(btn => {
+      btn.addEventListener('click', () => sendFeedback(btn.dataset.id, btn.dataset.fb === '1'));
     });
     el.chat.scrollTop = el.chat.scrollHeight;
   }
 
-  // 发送逻辑（回归最纯粹、最稳的 POST /chat）
+  async function sendFeedback(id, useful) {
+    const s = currentSession();
+    if (!s) return;
+    const msg = (s.messages || []).find(m => m.id === id);
+    if (!msg || msg.feedback !== null && msg.feedback !== undefined) return;
+
+    msg.feedback = useful;
+    msg.feedbackSending = true;
+    renderMessages();
+    try {
+      await fetch('/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id, useful: useful })
+      });
+    } catch (e) {
+      console.warn('[feedback]', e);
+    } finally {
+      msg.feedbackSending = false;
+      save();
+      renderMessages();
+    }
+  }
+
+  // 发送逻辑：带最近 3 轮历史 + 流式输出（失败自动回退 /chat）
   async function send(text) {
     const s = currentSession();
     if (!s || sending) return;
-    
+
+    // 当前这句还没进 messages，先取历史（去掉空回复和报错）
+    const history = (s.messages || [])
+      .filter(m => !m.pending && !m.error && m.content)
+      .slice(-6)
+      .map(m => ({ role: m.role, content: m.content }));
+
     s.messages.push({ role: 'user', content: text });
     if (s.messages.filter(m => m.role === 'user').length === 1) {
       s.title = text.slice(0, 16);
     }
     s.messages.push({ role: 'bot', content: '', pending: true });
-    
+
     save(); renderSessions(); renderMessages();
     sending = true;
     setUI(true);
 
+    const lastMsg = s.messages[s.messages.length - 1];
     try {
-      // 只传最基础的 message，杜绝后端解析出错
-      const res = await fetch('/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text })
-      });
-
-      if (!res.ok) throw new Error(`服务器状态码 ${res.status}`);
-      const data = await res.json();
-      
-      // 解析后端回复字段
-      const reply = data.reply || data.answer || data.content || data.message || '（未找到回复字段）';
-      
-      // 模拟打字机效果显示
-      await typewriter(s.messages[s.messages.length - 1], reply);
-      
+      const ok = await streamChat(text, history, lastMsg);
+      if (!ok) {
+        // 流式不可用（代理缓冲、老浏览器）→ 回退一次性接口
+        const res = await fetch('/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text, history: history })
+        });
+        if (!res.ok) {
+          let msg = `服务器状态码 ${res.status}`;
+          try {
+            const j = await res.json();
+            if (j && j.error) msg = j.error;
+          } catch (e) {}
+          throw new Error(msg);
+        }
+        const data = await res.json();
+        const reply = data.reply || data.answer || data.content || data.message || '（未找到回复字段）';
+        if (data.id) lastMsg.id = data.id;
+        await typewriter(lastMsg, reply);
+      }
     } catch (err) {
-      const lastMsg = s.messages[s.messages.length - 1];
+      lastMsg.pending = false;
       lastMsg.error = true;
       lastMsg.content = '请求失败: ' + err.message;
       renderMessages();
@@ -299,6 +356,73 @@
       setUI(false);
       save();
     }
+  }
+
+  // 流式读取：收到内容返回 true；连不上或一个字都没收到返回 false（交给上层回退）
+  async function streamChat(text, history, msgObj) {
+    let res;
+    try {
+      res = await fetch('/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text, history: history })
+      });
+    } catch (e) {
+      return false;
+    }
+    if (!res.ok || !res.body || !res.body.getReader) return false;
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    let acc = '';
+    let sources = '';
+    let got = 0;
+    let lastPaint = 0;
+
+    const paint = () => {
+      const now = Date.now();
+      if (now - lastPaint > 60) {
+        lastPaint = now;
+        msgObj.content = acc;
+        renderMessages();
+      }
+    };
+
+    while (true) {
+      const chunkRead = await reader.read();
+      if (chunkRead.done) break;
+      buf += decoder.decode(chunkRead.value, { stream: true });
+
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const line = block.trim();
+        if (!line.startsWith('data:')) continue;
+        let ev;
+        try { ev = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+        if (ev.type === 'meta') {
+          sources = ev.sources || '';
+          if (ev.id) msgObj.id = ev.id;
+        } else if (ev.type === 'token') {
+          acc += ev.text || '';
+          got += 1;
+          paint();
+        } else if (ev.type === 'done') {
+          if (ev.id) msgObj.id = ev.id;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.message || '流式输出出错');
+        }
+      }
+    }
+
+    if (!got) return false;
+    msgObj.pending = false;
+    msgObj.content = acc + (sources ? '\n\n' + sources : '');
+    lastPaint = 0;
+    renderMessages();
+    return true;
   }
 
   // 打字机效果（纯前端模拟，不依赖流式接口）
